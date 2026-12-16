@@ -414,95 +414,20 @@ def soil_evaporation(
     if ToExtract > 0:
         # Start stage 2
         NewCond_Stage2 = True
-        # Get sub-daily evaporative demand
-        Edt = ToExtract / ClockStruct_EvapTimeSteps
-        # Loop sub-daily steps
-        for jj in range(int(ClockStruct_EvapTimeSteps)):
-            # Get current water storage (mm)
-            Wevap_Sat, Wevap_Fc, Wevap_Wp, Wevap_Dry, Wevap_Act = evap_layer_water_content(
-                NewCond_th,
-                NewCond_EvapZ,
-                prof,
-            )
-            # Get water storage (mm) at start of stage 2 evaporation
-            Wupper = NewCond_Wstage2 * (Wevap_Sat - (Wevap_Fc - Soil_REW)) + (Wevap_Fc - Soil_REW)
-            # Get water storage (mm) when there is no evaporation
-            Wlower = Wevap_Dry
-            # Get relative depletion of evaporation storage in stage 2
-            Wrel = (Wevap_Act - Wlower) / (Wupper - Wlower)
-            # Check if need to expand evaporation layer
-            if Soil_EvapZmax > Soil_EvapZmin:
-                Wcheck = Soil_fWrelExp * (
-                    (Soil_EvapZmax - NewCond_EvapZ) / (Soil_EvapZmax - Soil_EvapZmin)
-                )
-                while (Wrel < Wcheck) and (NewCond_EvapZ < Soil_EvapZmax):
-                    # Expand evaporation layer by 1 mm
-                    NewCond_EvapZ = NewCond_EvapZ + 0.001
-                    # Update water storage (mm) in evaporation layer
-                    Wevap_Sat, Wevap_Fc, Wevap_Wp, Wevap_Dry, Wevap_Act = evap_layer_water_content(
-                        NewCond_th,
-                        NewCond_EvapZ,
-                        prof,
-                    )
-                    Wupper = NewCond_Wstage2 * (Wevap_Sat - (Wevap_Fc - Soil_REW)) + (
-                        Wevap_Fc - Soil_REW
-                    )
-                    Wlower = Wevap_Dry
-                    # Update relative depletion of evaporation storage
-                    Wrel = (Wevap_Act - Wlower) / (Wupper - Wlower)
-                    Wcheck = Soil_fWrelExp * (
-                        (Soil_EvapZmax - NewCond_EvapZ) / (Soil_EvapZmax - Soil_EvapZmin)
-                    )
-
-            # Get stage 2 evaporation reduction coefficient
-            Kr = (np.exp(Soil_fevap * Wrel) - 1) / (np.exp(Soil_fevap) - 1)
-            if Kr > 1:
-                Kr = 1
-
-            # Get water to extract (mm)
-            ToExtractStg2 = Kr * Edt
-
-            # Extract water from compartments
-            comp_sto = np.sum(prof.dzsum < NewCond_EvapZ) + 1
-            comp = -1
-            # prof = Soil_Profile
-            while (ToExtractStg2 > 0) and (comp < comp_sto):
-                # Increment compartment counter
-                comp = comp + 1
-                # Specify layer number
-                # Determine proportion of compartment in evaporation layer
-                if prof.dzsum[comp] > NewCond_EvapZ:
-                    factor = 1 - ((prof.dzsum[comp] - NewCond_EvapZ) / prof.dz[comp])
-                else:
-                    factor = 1
-
-                # Water storage (mm) at air dry
-                Wdry = 1000 * prof.th_dry[comp] * prof.dz[comp]
-                # Available water (mm)
-                W = 1000 * NewCond_th[comp] * prof.dz[comp]
-                # Water available in compartment for extraction (mm)
-                AvW = (W - Wdry) * factor
-                if AvW >= ToExtractStg2:
-                    # Update actual evaporation
-                    EsAct = EsAct + ToExtractStg2
-                    # Update depth of water in current compartment
-                    W = W - ToExtractStg2
-                    # Update total water to be extracted
-                    ToExtract = ToExtract - ToExtractStg2
-                    # Update water to be extracted from surface layer (stage 1)
-                    ToExtractStg2 = 0
-                else:
-                    # Update actual evaporation
-                    EsAct = EsAct + AvW
-                    # Update depth of water in current compartment
-                    W = W - AvW
-                    # Update water to be extracted from surface layer (stage 1)
-                    ToExtractStg2 = ToExtractStg2 - AvW
-                    # Update total water to be extracted
-                    ToExtract = ToExtract - AvW
-
-                # Update water content
-                NewCond_th[comp] = W / (1000 * prof.dz[comp])
+        NewCond_EvapZ, EsAct = stage_two_evaporation(
+            float(ToExtract),
+            int(ClockStruct_EvapTimeSteps),
+            NewCond_th,
+            float(NewCond_EvapZ),
+            float(NewCond_Wstage2),
+            float(EsAct),
+            prof,
+            float(Soil_EvapZmin),
+            float(Soil_EvapZmax),
+            float(Soil_REW),
+            float(Soil_fWrelExp),
+            float(Soil_fevap),
+        )
 
     ## Store potential evaporation for irrigation calculations on next day ##
     NewCond_Epot = EsPot
@@ -518,6 +443,110 @@ def soil_evaporation(
         EsAct,
         EsPot,
     )
+
+@njit
+def stage_two_evaporation(
+    ToExtract, ClockStruct_EvapTimeSteps, NewCond_th, NewCond_EvapZ, NewCond_Wstage2, EsAct,
+    prof, Soil_EvapZmin, Soil_EvapZmax, Soil_REW, Soil_fWrelExp, Soil_fevap,
+):
+    """Stage 2 of soil evaporation in sub-daily steps, compiled with numba.
+
+    The loop below is the original code of `soil_evaporation`, moved here unchanged: the layer
+    expansion in steps of 1 mm calls `evap_layer_water_content` several hundred times a day, and
+    in interpreted Python this loop took about half of the model's run time. The arithmetic and
+    its order are the same, so the results are identical. Updates `NewCond_th` in place and
+    returns the new evaporation depth and the actual evaporation."""
+    # Get sub-daily evaporative demand
+    Edt = ToExtract / ClockStruct_EvapTimeSteps
+    # Loop sub-daily steps
+    for jj in range(int(ClockStruct_EvapTimeSteps)):
+        # Get current water storage (mm)
+        Wevap_Sat, Wevap_Fc, Wevap_Wp, Wevap_Dry, Wevap_Act = evap_layer_water_content(
+            NewCond_th,
+            NewCond_EvapZ,
+            prof,
+        )
+        # Get water storage (mm) at start of stage 2 evaporation
+        Wupper = NewCond_Wstage2 * (Wevap_Sat - (Wevap_Fc - Soil_REW)) + (Wevap_Fc - Soil_REW)
+        # Get water storage (mm) when there is no evaporation
+        Wlower = Wevap_Dry
+        # Get relative depletion of evaporation storage in stage 2
+        Wrel = (Wevap_Act - Wlower) / (Wupper - Wlower)
+        # Check if need to expand evaporation layer
+        if Soil_EvapZmax > Soil_EvapZmin:
+            Wcheck = Soil_fWrelExp * (
+                (Soil_EvapZmax - NewCond_EvapZ) / (Soil_EvapZmax - Soil_EvapZmin)
+            )
+            while (Wrel < Wcheck) and (NewCond_EvapZ < Soil_EvapZmax):
+                # Expand evaporation layer by 1 mm
+                NewCond_EvapZ = NewCond_EvapZ + 0.001
+                # Update water storage (mm) in evaporation layer
+                Wevap_Sat, Wevap_Fc, Wevap_Wp, Wevap_Dry, Wevap_Act = evap_layer_water_content(
+                    NewCond_th,
+                    NewCond_EvapZ,
+                    prof,
+                )
+                Wupper = NewCond_Wstage2 * (Wevap_Sat - (Wevap_Fc - Soil_REW)) + (
+                    Wevap_Fc - Soil_REW
+                )
+                Wlower = Wevap_Dry
+                # Update relative depletion of evaporation storage
+                Wrel = (Wevap_Act - Wlower) / (Wupper - Wlower)
+                Wcheck = Soil_fWrelExp * (
+                    (Soil_EvapZmax - NewCond_EvapZ) / (Soil_EvapZmax - Soil_EvapZmin)
+                )
+
+        # Get stage 2 evaporation reduction coefficient
+        Kr = (np.exp(Soil_fevap * Wrel) - 1) / (np.exp(Soil_fevap) - 1)
+        if Kr > 1:
+            Kr = 1
+
+        # Get water to extract (mm)
+        ToExtractStg2 = Kr * Edt
+
+        # Extract water from compartments
+        comp_sto = np.sum(prof.dzsum < NewCond_EvapZ) + 1
+        comp = -1
+        # prof = Soil_Profile
+        while (ToExtractStg2 > 0) and (comp < comp_sto):
+            # Increment compartment counter
+            comp = comp + 1
+            # Specify layer number
+            # Determine proportion of compartment in evaporation layer
+            if prof.dzsum[comp] > NewCond_EvapZ:
+                factor = 1 - ((prof.dzsum[comp] - NewCond_EvapZ) / prof.dz[comp])
+            else:
+                factor = 1
+
+            # Water storage (mm) at air dry
+            Wdry = 1000 * prof.th_dry[comp] * prof.dz[comp]
+            # Available water (mm)
+            W = 1000 * NewCond_th[comp] * prof.dz[comp]
+            # Water available in compartment for extraction (mm)
+            AvW = (W - Wdry) * factor
+            if AvW >= ToExtractStg2:
+                # Update actual evaporation
+                EsAct = EsAct + ToExtractStg2
+                # Update depth of water in current compartment
+                W = W - ToExtractStg2
+                # Update total water to be extracted
+                ToExtract = ToExtract - ToExtractStg2
+                # Update water to be extracted from surface layer (stage 1)
+                ToExtractStg2 = 0
+            else:
+                # Update actual evaporation
+                EsAct = EsAct + AvW
+                # Update depth of water in current compartment
+                W = W - AvW
+                # Update water to be extracted from surface layer (stage 1)
+                ToExtractStg2 = ToExtractStg2 - AvW
+                # Update total water to be extracted
+                ToExtract = ToExtract - AvW
+
+            # Update water content
+            NewCond_th[comp] = W / (1000 * prof.dz[comp])
+    return NewCond_EvapZ, EsAct
+
 
 if __name__ == "__main__":
     cc.compile()
